@@ -107,7 +107,6 @@ def check_timeout():
     return False
 
 def load_image_tensor(img, device, long_side):
-    """Resize image and convert to tensor for LightGlue"""
     h, w = img.shape[:2]
     scale = long_side / max(h, w)
     new_h, new_w = int(h * scale), int(w * scale)
@@ -115,6 +114,13 @@ def load_image_tensor(img, device, long_side):
     img_resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
     tensor = torch.from_numpy(img_resized).permute(2, 0, 1).float().to(device) / 255.0
     return tensor, scale
+
+def get_image_paths(d_path):
+    extensions = ['*.jpg', '*.png', '*.jpeg', '*.JPG', '*.PNG']
+    paths = []
+    for ext in extensions:
+        paths.extend(list(d_path.glob(ext)))
+    return sorted(list(set(paths)))
 
 class RonniPipelineMatcher:
     def __init__(self, device_id):
@@ -129,10 +135,6 @@ class RonniPipelineMatcher:
         self.matcher = LightGlue(features='aliked', depth_confidence=-1, width_confidence=-1).eval().to(self.device)
 
     def split_image(self, image_tensor):
-        """
-        Split image into 4 quadrants + 1 resized version (50%).
-        Returns: List of 5 tensors and coordinate offsets.
-        """
         _, h, w = image_tensor.shape
         h_crop = h if h % 2 == 0 else h - 1
         w_crop = w if w % 2 == 0 else w - 1
@@ -159,12 +161,10 @@ class RonniPipelineMatcher:
         return tiles, offsets
 
     def extract_features(self, tensor):
-        """Helper to extract and cache features for a single tile/image"""
         with torch.no_grad():
             return self.extractor({'image': tensor.unsqueeze(0)})
 
     def match_features(self, f0, f1):
-        """Run LightGlue on pre-extracted features"""
         with torch.no_grad():
             matches = self.matcher({'image0': f0, 'image1': f1})
             
@@ -185,11 +185,6 @@ class RonniPipelineMatcher:
             return mkpts0, mkpts1
 
     def restore_coords(self, kpts, w_orig):
-        """
-        Reverse the 90 degree CCW rotation.
-        Logic: The image was rotated 90 CCW. So (x, y) in rotated image corresponds to 
-        (w_orig - y, x) in original image.
-        """
         if len(kpts) == 0: return kpts
         
         restored = np.zeros_like(kpts)
@@ -307,7 +302,6 @@ class ImageCache:
         return img.copy()
 
 def gpu_worker_ronni(gpu_id, pair_list, img_paths, image_cache):
-    """Worker function for specific GPU"""
     results = []
     matcher = RonniPipelineMatcher(device_id=gpu_id)
     
@@ -472,21 +466,20 @@ class Reconstructor:
                 logger.error(f"Reconstruction failed for {scene_name}: {e}")
         return all_poses
 
-def process_dataset(dataset_name):
+def process_dataset(dataset_name, valid_names):
     print(f"\n=== Processing {dataset_name} ===")
-    if check_timeout(): return []
     
     if (Config.TEST_PATH / dataset_name).exists(): 
         d_path = Config.TEST_PATH / dataset_name
     else: 
         d_path = Config.TRAIN_PATH / dataset_name
+
+    img_paths = get_image_paths(d_path)
+    img_paths = [p for p in img_paths if p.name in valid_names]
     
-    img_paths = sorted(list(d_path.glob('*.png')) + list(d_path.glob('*.jpg')))
-    if not img_paths:
-        img_paths = sorted(list(d_path.rglob('*.png')) + list(d_path.rglob('*.jpg')))
-    
-    if not img_paths: return []
-    
+    if not img_paths or len(img_paths) < 2: 
+        return []
+
     retriever = GlobalRetriever()
     global_feats = retriever.extract_batched(img_paths, batch_size=Config.BATCH_SIZE)
     del retriever
@@ -521,14 +514,14 @@ def process_dataset(dataset_name):
     work_out = Config.WORK_DIR / dataset_name
     poses = recon.run(scenes, work_out)
     
-    results = []
-    identity_R = '1.0;0.0;0.0;0.0;1.0;0.0;0.0;0.0;1.0'
-    identity_t = '0.0;0.0;0.0'
+    dataset_results = []
     
     for p in img_paths:
         name = p.name
-        R_str, t_str = identity_R, identity_t
-        assigned_scene = None
+        
+        found_pose = False
+        R_str, t_str = "", ""
+        assigned_scene = ""
         
         for scene_name, scene_poses in poses.items():
             if name in scene_poses:
@@ -536,68 +529,76 @@ def process_dataset(dataset_name):
                 R_flat = pose_data['R'].flatten()
                 t_flat = pose_data['t'].flatten()
                 
-                if (np.isnan(R_flat).any() or np.isnan(t_flat).any() or 
-                    np.isinf(R_flat).any() or np.isinf(t_flat).any()):
-                      R_str, t_str = identity_R, identity_t
-                else:
+                if not (np.isnan(R_flat).any() or np.isnan(t_flat).any() or 
+                        np.isinf(R_flat).any() or np.isinf(t_flat).any()):
                     R_str = ';'.join(map(str, R_flat))
                     t_str = ';'.join(map(str, t_flat))
-                
-                assigned_scene = scene_name
+                    assigned_scene = scene_name
+                    found_pose = True
                 break
         
-        if assigned_scene is None:
-            found = False
-            for s_name, s_imgs in scenes.items():
-                if name in s_imgs: assigned_scene = s_name; found = True; break
-            if not found: assigned_scene = list(scenes.keys())[0] if len(scenes) > 0 else "scene_0"
-
-        results.append({
-            'dataset': dataset_name,
-            'scene': assigned_scene,
-            'image': name, 
-            'rotation_matrix': R_str,
-            'translation_vector': t_str
-        })
-    return results
+        if found_pose:
+            dataset_results.append({
+                'dataset': dataset_name,
+                'image': name,
+                'scene': assigned_scene,
+                'rotation_matrix': R_str,
+                'translation_vector': t_str
+            })
+            
+    return dataset_results
 
 def main():
-    all_res = []
-    target_path = Config.TEST_PATH if (Config.TEST_PATH.exists() and any(Config.TEST_PATH.iterdir())) else Config.TRAIN_PATH
-    datasets = [x.name for x in target_path.iterdir() if x.is_dir()]
+    sample_sub_path = Config.BASE_PATH / 'sample_submission.csv'
     
-    if not datasets:
-        all_res.append({
-            'image_id': 0, 'dataset': 'd', 'scene': 's', 'image': 'test.png', 
-            'rotation_matrix': '1.0;0.0;0.0;0.0;1.0;0.0;0.0;0.0;1.0', 
-            'translation_vector': '0.0;0.0;0.0'
-        })
+    if sample_sub_path.exists():
+        df = pd.read_csv(sample_sub_path)
     else:
-        for ds in datasets:
-            if check_timeout(): break
-            all_res.extend(process_dataset(ds))
-        
-    df = pd.DataFrame(all_res)
-    
-    if 'image_id' not in df.columns:
-        df.reset_index(drop=True, inplace=True)
-        df.insert(0, 'image_id', df.index)
-        
-    for col in ['dataset', 'scene', 'image']:
-        if col in df.columns:
-            df[col] = df[col].fillna('unknown')
-            
-    default_R = '1.0;0.0;0.0;0.0;1.0;0.0;0.0;0.0;1.0'
-    default_t = '0.0;0.0;0.0'
-    if 'rotation_matrix' not in df.columns: df['rotation_matrix'] = default_R
-    if 'translation_vector' not in df.columns: df['translation_vector'] = default_t
-    
-    df['rotation_matrix'] = df['rotation_matrix'].fillna(default_R)
-    df['translation_vector'] = df['translation_vector'].fillna(default_t)
+        print("Warning: sample_submission.csv not found. Creating dummy.")
+        df = pd.DataFrame(columns=['image_id', 'dataset', 'scene', 'image', 'rotation_matrix', 'translation_vector'])
 
-    cols = ['image_id', 'dataset', 'scene', 'image', 'rotation_matrix', 'translation_vector']
-    df[cols].to_csv('submission.csv', index=False)
-    print("\n✓ Saved submission.csv")
+    identity_R = '1.0;0.0;0.0;0.0;1.0;0.0;0.0;0.0;1.0'
+    identity_t = '0.0;0.0;0.0'
+    
+    if 'rotation_matrix' not in df.columns: df['rotation_matrix'] = identity_R
+    if 'translation_vector' not in df.columns: df['translation_vector'] = identity_t
+    
+    df['rotation_matrix'] = df['rotation_matrix'].fillna(identity_R)
+    df['translation_vector'] = df['translation_vector'].fillna(identity_t)
+
+    if len(df) > 0:
+        datasets = df['dataset'].unique()
+    else:
+        target_path = Config.TEST_PATH if (Config.TEST_PATH.exists() and any(Config.TEST_PATH.iterdir())) else Config.TRAIN_PATH
+        datasets = [x.name for x in target_path.iterdir() if x.is_dir()]
+    
+    print(f"Datasets to process: {datasets}")
+
+    for ds in datasets:
+        if check_timeout(): 
+            print("Time limit reached! Stop processing but save current results.")
+            break
+        
+        valid_names_set = set(df[df['dataset'] == ds]['image'].values)
+        
+        try:
+            new_results = process_dataset(ds, valid_names_set)
+            
+            for res in new_results:
+                mask = (df['dataset'] == ds) & (df['image'] == res['image'])
+                df.loc[mask, 'rotation_matrix'] = res['rotation_matrix']
+                df.loc[mask, 'translation_vector'] = res['translation_vector']
+                if 'scene' in res:
+                    df.loc[mask, 'scene'] = res['scene']
+                    
+        except Exception as e:
+            logger.error(f"CRITICAL FAIL on dataset {ds}: {e}")
+
+    out_cols = ['image_id', 'dataset', 'scene', 'image', 'rotation_matrix', 'translation_vector']
+    final_cols = [c for c in out_cols if c in df.columns]
+    
+    df[final_cols].to_csv('submission.csv', index=False)
+    print("\n✓ Saved submission.csv with shape:", df.shape)
     if not df.empty: print(df.head())
 
 if __name__ == "__main__":
